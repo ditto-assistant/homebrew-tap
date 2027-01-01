@@ -40,35 +40,53 @@ installation with its own package manager before linking Homebrew. Do not use
 `brew link --overwrite` to hide the collision. Uninstall leaves your account
 configuration and Homebrew dependencies alone.
 
-Homebrew owns the installed files and upgrades. The launcher sets
-`HEYDITTO_INSTALL_METHOD=homebrew` and `HEYDITTO_NO_UPDATE=1`; `libexec/INSTALL_METHOD`
-also contains `homebrew`. CLI updater work under DITTO-1502 must honor this
-contract (or detect the Homebrew Cellar) and recommend `brew upgrade ditto-assistant/tap/heyditto` rather than run npm or write into the keg. Version
-2.33.0 has no automatic package updater. Future releases must pass the offline
-checks and have their updater ownership reviewed before promotion.
+Homebrew owns the installed files and upgrades. The launcher invokes
+`dist/entry.js` with `HEYDITTO_INSTALL_METHOD=homebrew` and
+`HEYDITTO_NO_UPDATE=1`; `libexec/INSTALL_METHOD` also contains `homebrew`.
+The CLI updater honors this contract and detects the Homebrew Cellar, keeping
+self-updates ineligible and directing upgrades to
+`brew upgrade ditto-assistant/tap/heyditto`.
 
 ## Release maintenance
 
 Owner: Ditto CLI maintainers (Peyton Spencer); tracked by DITTO-1546.
 
-1. Finish the CLI semantic-release workflow and confirm the exact version exists
-   on npm. Never update from an unmerged branch, anticipated version or tag alone.
-2. In a fresh tap branch run `python3 scripts/update-formula.py X.Y.Z`. It checks
-   npm SHA512, the published package metadata, matching release tag and source lockfile, then pins
-   source SHA256, lockfile SHA256, source commit and supported Node minimum.
-   Its checks remain active under Python optimization. It refuses changed executable layout, license or unsupported Node conventions; changed conventions require manual review even when semantically equivalent.
-3. Review the actual package changes, including updater ownership and any native
-   dependency requirements. Install and run `brew test` and `brew audit`.
-4. Push a PR, wait for macOS/Linux install tests and Ditto Review, then merge at
-   the validated head. Publication to npm must precede promotion in the tap.
+### Automated npm release sync
 
-The `Prepare published release update` workflow accepts an exact published
-version and uploads a patch for review. It deliberately needs only the built-in
-read-only GitHub token: no cross-repository PAT, app grant or npm publishing
-credential. Download/apply the patch in a fresh branch and open a PR. It does
-not push, merge, publish npm or activate unattended formula updates. An upstream
-release hook can later invoke this workflow only with separately authorized
-cross-repository credentials; none were created for this task.
+The `Sync HeyDitto CLI release` workflow (`.github/workflows/heyditto-release.yml`)
+polls the public npm registry hourly (and supports manual `workflow_dispatch`
+with `dry_run`). When a newer stable `@heyditto/cli` version is live on npm, it:
+
+1. Verifies npm SHA-512 integrity, SLSA provenance (or `gitHead`) matching the
+   published `vX.Y.Z` Git tag, source `package-lock.json` parity, and embedded
+   `dist/update-lock.json` integrity match.
+2. Opens one PR per version using only the built-in `GITHUB_TOKEN` (no
+   cross-repository PAT, GitHub App grant, or npm token).
+3. Runs the full `Formula validation` workflow (`generator`, `macos-15`, and
+   `ubuntu-24.04` `brew install`, `brew test`, `brew audit`, `brew uninstall`)
+   against the PR's exact head SHA.
+4. Waits up to 15 minutes for exact-head `ditto-code[bot]` `APPROVED` and zero
+   unresolved review threads, then squash-merges. A PR with requested changes
+   stays open for review, and a closed PR stays closed.
+
+### Manual formula updates
+
+1. Finish the CLI semantic-release workflow and confirm the exact version is
+   approved and live on npm. Never update from an unmerged branch, anticipated
+   version, or tag alone.
+2. In a fresh tap branch run `python3 scripts/update-formula.py X.Y.Z`. It
+   checks npm SHA-512, SLSA provenance / `gitHead`, matching release tag,
+   source `package-lock.json`, and `dist/update-lock.json`, then pins source
+   SHA-256, lockfile SHA-256, source commit, and supported Node minimum. Its
+   checks remain active under Python optimization. It refuses changed
+   executable layout, license, or unsupported Node conventions.
+3. Review the actual package changes, including updater ownership and any
+   native dependency requirements. Install and run `brew test` and `brew audit`.
+4. Push a PR, wait for macOS/Linux install tests and Ditto Review, then merge
+   at the validated head. Publication to npm must precede promotion in the tap.
+
+The `Prepare published release update` workflow also remains available to
+export a reviewable patch artifact for an exact published version.
 
 CI installs the candidate tap from its checked-out PR tree and exercises the
 installed command, including a disposable Git preview with Node networking

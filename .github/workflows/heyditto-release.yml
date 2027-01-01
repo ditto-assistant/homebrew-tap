@@ -1,0 +1,72 @@
+name: Sync HeyDitto CLI release
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Verify the published npm release and plan the update without writing
+        type: boolean
+        default: true
+  schedule:
+    # Poll npm for newly approved @heyditto/cli releases and recover delayed approvals.
+    - cron: '17 * * * *'
+
+permissions: {}
+
+concurrency:
+  group: heyditto-release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: github.repository == 'ditto-assistant/homebrew-tap' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      needs_merge: ${{ steps.plan.outputs.needs_merge }}
+      pr_number: ${{ steps.plan.outputs.pr_number }}
+      head_sha: ${{ steps.plan.outputs.head_sha }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify latest npm release and open or locate update PR
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: python3 scripts/sync-heyditto.py plan
+
+  validate:
+    needs: plan
+    if: needs.plan.outputs.needs_merge == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.plan.outputs.head_sha }}
+
+  merge:
+    needs: [plan, validate]
+    if: needs.plan.outputs.needs_merge == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Wait for exact-head Ditto approval and merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          EXPECTED_HEAD: ${{ needs.plan.outputs.head_sha }}
+        run: python3 scripts/sync-heyditto.py merge --expected-head "$EXPECTED_HEAD"
