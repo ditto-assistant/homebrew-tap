@@ -9,12 +9,16 @@ from pathlib import Path
 import re
 import subprocess
 import tarfile
+import tempfile
 import urllib.request
 
 PACKAGE_NAME = "@heyditto/cli"
 SOURCE_REPO = "ditto-assistant/ditto-cli"
 SOURCE_REPO_URL = f"https://github.com/{SOURCE_REPO}"
 PUBLISH_WORKFLOW_PATH = ".github/workflows/publish.yml"
+SIGNER_WORKFLOW = f"{SOURCE_REPO}/{PUBLISH_WORKFLOW_PATH}"
+SIGNER_SAN = f"{SOURCE_REPO_URL}/{PUBLISH_WORKFLOW_PATH}@refs/heads/main"
+OIDC_ISSUER = "https://token.actions.githubusercontent.com"
 ATTESTATIONS_PREFIX = "https://registry.npmjs.org/-/npm/v1/attestations/"
 SLSA_PREDICATE_TYPE = "https://slsa.dev/provenance/v1"
 STABLE_VERSION_RE = r"[0-9]+\.[0-9]+\.[0-9]+"
@@ -42,7 +46,46 @@ def release_commit(version):
     return commit
 
 
-def verify_provenance_commit(meta, version, expected_sha512_hex):
+def verify_sigstore_bundle(archive_bytes, bundle):
+    """Cryptographically verify the Sigstore bundle against the tarball and GitHub Actions OIDC identity."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        tarball_path = tmp / "package.tgz"
+        bundle_path = tmp / "bundle.json"
+        tarball_path.write_bytes(archive_bytes)
+        bundle_path.write_text(json.dumps(bundle), encoding="utf-8")
+        try:
+            result = subprocess.run(
+                [
+                    "gh", "attestation", "verify", str(tarball_path),
+                    "--bundle", str(bundle_path),
+                    "--digest-alg", "sha512",
+                    "--repo", SOURCE_REPO,
+                    "--signer-workflow", SIGNER_WORKFLOW,
+                    "--source-ref", "refs/heads/main",
+                    "--cert-oidc-issuer", OIDC_ISSUER,
+                    "--predicate-type", SLSA_PREDICATE_TYPE,
+                    "--format", "json",
+                ],
+                capture_output=True, text=True, timeout=60,
+            )
+        except OSError as error:
+            raise ValueError(f"update-formula: Sigstore verifier unavailable: {error}") from error
+    require(
+        result.returncode == 0,
+        f"Sigstore provenance verification failed: {(result.stderr or result.stdout).strip()}",
+    )
+    try:
+        entries = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise ValueError("update-formula: Sigstore verifier returned invalid JSON") from error
+    require(isinstance(entries, list) and len(entries) == 1, "expected one verified Sigstore provenance result")
+    verification = entries[0].get("verificationResult")
+    require(isinstance(verification, dict), "missing Sigstore verificationResult")
+    return verification
+
+
+def verify_provenance_commit(meta, version, archive_bytes, expected_sha512_hex):
     attestations_meta = (meta.get("dist") or {}).get("attestations") or {}
     attestations_url = attestations_meta.get("url")
     if not attestations_url:
@@ -57,9 +100,28 @@ def verify_provenance_commit(meta, version, expected_sha512_hex):
         if item.get("predicateType") == SLSA_PREDICATE_TYPE
     ]
     require(len(slsa_items) == 1, "expected one SLSA provenance attestation")
-    envelope = (slsa_items[0].get("bundle") or {}).get("dsseEnvelope") or {}
-    raw_payload = base64.b64decode(envelope.get("payload") or "")
-    statement = json.loads(raw_payload)
+    bundle = slsa_items[0].get("bundle")
+    require(isinstance(bundle, dict), "SLSA provenance attestation is missing its Sigstore bundle")
+
+    verification = verify_sigstore_bundle(archive_bytes, bundle)
+    cert = (verification.get("signature") or {}).get("certificate") or {}
+    require(
+        cert.get("issuer") == OIDC_ISSUER
+        and cert.get("subjectAlternativeName") == SIGNER_SAN
+        and cert.get("sourceRepositoryURI") == SOURCE_REPO_URL
+        and cert.get("sourceRepositoryRef") == "refs/heads/main",
+        "verified Sigstore certificate identity mismatch",
+    )
+    cert_commit = cert.get("sourceRepositoryDigest")
+    signer_commit = cert.get("buildSignerDigest")
+    require(
+        isinstance(cert_commit, str)
+        and re.fullmatch(r"[0-9a-f]{40}", cert_commit)
+        and cert_commit == signer_commit,
+        "verified Sigstore certificate is missing a consistent source commit digest",
+    )
+
+    statement = verification.get("statement") or {}
     subjects = statement.get("subject") or []
     expected_subject = f"pkg:npm/%40heyditto/cli@{version}"
     require(
@@ -85,13 +147,13 @@ def verify_provenance_commit(meta, version, expected_sha512_hex):
         if dep.get("uri") == expected_uri
     ]
     commits = [c for c in commits if isinstance(c, str) and re.fullmatch(r"[0-9a-f]{40}", c)]
-    require(len(commits) == 1, "SLSA provenance is missing a valid source gitCommit")
-    return commits[0]
+    require(len(commits) == 1 and commits[0] == cert_commit, "SLSA provenance commit does not match verified signer digest")
+    return cert_commit
 
 
-def resolve_source_commit(meta, version, expected_sha512_hex):
+def resolve_source_commit(meta, version, archive_bytes, expected_sha512_hex):
     git_head = meta.get("gitHead")
-    provenance_commit = verify_provenance_commit(meta, version, expected_sha512_hex)
+    provenance_commit = verify_provenance_commit(meta, version, archive_bytes, expected_sha512_hex)
     if git_head is not None:
         require(isinstance(git_head, str) and re.fullmatch(r"[0-9a-f]{40}", git_head), "npm must identify its source commit")
         if provenance_commit is not None:
@@ -119,6 +181,7 @@ def verify_update_lock(tar, version, lock_packages):
         locked = lock_packages.get(pkg_path)
         require(
             locked is not None
+            and locked.get("version") == item.get("version")
             and locked.get("resolved") == item.get("resolved")
             and locked.get("integrity") == item.get("integrity"),
             f"published update-lock does not match source package-lock.json: {pkg_path}",
@@ -135,7 +198,7 @@ def prepare_formula_content(version, formula_text):
     digest_bytes = hashlib.sha512(archive).digest()
     expected_sri = "sha512-" + base64.b64encode(digest_bytes).decode()
     require((meta.get("dist") or {}).get("integrity") == expected_sri, "npm tarball integrity mismatch")
-    commit = resolve_source_commit(meta, version, digest_bytes.hex())
+    commit = resolve_source_commit(meta, version, archive, digest_bytes.hex())
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
         package = json.load(tar.extractfile("package/package.json"))
         require(package.get("name") == meta["name"] and package.get("version") == version, "published release metadata or formula structure mismatch")

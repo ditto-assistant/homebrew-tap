@@ -331,7 +331,14 @@ def reconcile_merge(expected_head):
 
 def wait_and_merge(expected_head):
     deadline = time.monotonic() + WAIT_SECONDS
-    while reconcile_merge(expected_head) and time.monotonic() < deadline:
+    while True:
+        if not reconcile_merge(expected_head):
+            return
+        if time.monotonic() >= deadline:
+            sys.exit(
+                "Timed out waiting for exact-head Ditto approval and green checks; "
+                "the release PR remains open and was not merged."
+            )
         time.sleep(POLL_SECONDS)
         run("git", "fetch", "--quiet", "origin", "main")
         run("git", "reset", "--quiet", "--hard", "FETCH_HEAD")

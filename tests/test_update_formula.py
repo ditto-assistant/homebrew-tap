@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -78,41 +79,52 @@ class UpdateFormulaTests(unittest.TestCase):
             }
         }
 
-    def make_attestation(self, sha512_hex, commit=None, workflow_repo=None):
-        statement = {
-            "subject": [{"name": f"pkg:npm/%40heyditto/cli@{self.version}", "digest": {"sha512": sha512_hex}}],
-            "predicate": {
-                "buildDefinition": {
-                    "externalParameters": {
-                        "workflow": {
-                            "repository": workflow_repo or "https://github.com/ditto-assistant/ditto-cli",
-                            "path": ".github/workflows/publish.yml",
-                            "ref": "refs/heads/main",
-                        }
-                    },
-                    "resolvedDependencies": [
-                        {
-                            "uri": "git+https://github.com/ditto-assistant/ditto-cli@refs/heads/main",
-                            "digest": {"gitCommit": commit or self.commit},
-                        }
-                    ],
+    def make_verified_result(self, sha512_hex, commit=None, workflow_repo=None, cert_issuer=None):
+        resolved_commit = commit or self.commit
+        repo_url = workflow_repo or "https://github.com/ditto-assistant/ditto-cli"
+        return {
+            "signature": {
+                "certificate": {
+                    "issuer": cert_issuer or "https://token.actions.githubusercontent.com",
+                    "subjectAlternativeName": f"{repo_url}/.github/workflows/publish.yml@refs/heads/main",
+                    "sourceRepositoryURI": repo_url,
+                    "sourceRepositoryRef": "refs/heads/main",
+                    "sourceRepositoryDigest": resolved_commit,
+                    "buildSignerDigest": resolved_commit,
                 }
             },
-        }
-        return {
-            "attestations": [
-                {
-                    "predicateType": "https://slsa.dev/provenance/v1",
-                    "bundle": {
-                        "dsseEnvelope": {
-                            "payload": base64.b64encode(json.dumps(statement).encode()).decode()
-                        }
-                    },
-                }
-            ]
+            "statement": {
+                "subject": [{"name": f"pkg:npm/%40heyditto/cli@{self.version}", "digest": {"sha512": sha512_hex}}],
+                "predicate": {
+                    "buildDefinition": {
+                        "externalParameters": {
+                            "workflow": {
+                                "repository": repo_url,
+                                "path": ".github/workflows/publish.yml",
+                                "ref": "refs/heads/main",
+                            }
+                        },
+                        "resolvedDependencies": [
+                            {
+                                "uri": f"git+{repo_url}@refs/heads/main",
+                                "digest": {"gitCommit": resolved_commit},
+                            }
+                        ],
+                    }
+                },
+            },
         }
 
-    def run_update(self, bad_integrity=False, tag=None, include_update_lock=True, attestation_commit=None, workflow_repo=None):
+    def run_update(
+        self,
+        bad_integrity=False,
+        tag=None,
+        include_update_lock=True,
+        attestation_commit=None,
+        workflow_repo=None,
+        cert_issuer=None,
+        use_real_verifier=False,
+    ):
         pkg_data = json.dumps(self.package).encode()
         lock_data = json.dumps(self.update_lock).encode()
         archive = io.BytesIO()
@@ -129,7 +141,49 @@ class UpdateFormulaTests(unittest.TestCase):
         self.metadata["dist"]["integrity"] = "sha512-" + base64.b64encode(digest).decode()
         if bad_integrity:
             self.metadata["dist"]["integrity"] = "sha512-invalid"
-        attestation = self.make_attestation(digest.hex(), commit=attestation_commit, workflow_repo=workflow_repo)
+        forged_statement = {
+            "subject": [{"name": f"pkg:npm/%40heyditto/cli@{self.version}", "digest": {"sha512": digest.hex()}}],
+            "predicateType": "https://slsa.dev/provenance/v1",
+            "predicate": {
+                "buildDefinition": {
+                    "externalParameters": {
+                        "workflow": {
+                            "repository": "https://github.com/ditto-assistant/ditto-cli",
+                            "path": ".github/workflows/publish.yml",
+                            "ref": "refs/heads/main",
+                        }
+                    },
+                    "resolvedDependencies": [
+                        {
+                            "uri": "git+https://github.com/ditto-assistant/ditto-cli@refs/heads/main",
+                            "digest": {"gitCommit": self.commit},
+                        }
+                    ],
+                }
+            },
+        }
+        attestation_doc = {
+            "attestations": [
+                {
+                    "predicateType": "https://slsa.dev/provenance/v1",
+                    "bundle": {
+                        "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+                        "verificationMaterial": {},
+                        "dsseEnvelope": {
+                            "payloadType": "application/vnd.in-toto+json",
+                            "payload": base64.b64encode(json.dumps(forged_statement).encode()).decode(),
+                            "signatures": [{"sig": base64.b64encode(b"forged").decode()}],
+                        },
+                    },
+                }
+            ]
+        }
+        verified_result = self.make_verified_result(
+            digest.hex(),
+            commit=attestation_commit,
+            workflow_repo=workflow_repo,
+            cert_issuer=cert_issuer,
+        )
 
         def fetch(url):
             if url.endswith(f"/{self.version}"):
@@ -137,15 +191,21 @@ class UpdateFormulaTests(unittest.TestCase):
             if url.endswith(".tgz"):
                 return blob
             if "/attestations/" in url:
-                return json.dumps(attestation).encode()
+                return json.dumps(attestation_doc).encode()
             if url.endswith("/package-lock.json"):
                 return json.dumps(self.lock).encode()
             raise RuntimeError("unexpected URL: " + url)
 
+        verifier_ctx = (
+            patch.object(updater, "verify_sigstore_bundle", return_value=verified_result)
+            if not use_real_verifier
+            else patch.object(updater, "verify_sigstore_bundle", wraps=updater.verify_sigstore_bundle)
+        )
         with patch.object(updater, "__file__", str(self.root / "scripts/update-formula.py")), \
              patch.object(sys, "argv", ["update-formula.py", self.version]), \
              patch.object(updater, "fetch", side_effect=fetch), \
              patch.object(updater, "release_commit", return_value=tag or self.commit, create=True), \
+             verifier_ctx, \
              patch("sys.stdout", new_callable=io.StringIO):
             updater.main()
 
@@ -160,6 +220,13 @@ class UpdateFormulaTests(unittest.TestCase):
         self.run_update()
         self.assertIn(self.commit + "/package-lock.json", self.formula.read_text())
 
+    def test_reject_forged_sigstore_bundle(self):
+        if shutil.which("gh") is None:
+            self.skipTest("gh CLI is required for real Sigstore bundle verification test")
+        with self.assertRaisesRegex(ValueError, "Sigstore provenance verification failed"):
+            self.run_update(use_real_verifier=True)
+        self.assertEqual(self.formula.read_text(), self.original)
+
     def test_reject_bad_integrity(self):
         with self.assertRaisesRegex(ValueError, "integrity mismatch"):
             self.run_update(bad_integrity=True)
@@ -171,8 +238,13 @@ class UpdateFormulaTests(unittest.TestCase):
         self.assertEqual(self.formula.read_text(), self.original)
 
     def test_reject_foreign_provenance_workflow(self):
-        with self.assertRaisesRegex(ValueError, "SLSA provenance workflow identity mismatch"):
+        with self.assertRaisesRegex(ValueError, "verified Sigstore certificate identity mismatch"):
             self.run_update(workflow_repo="https://github.com/evil/ditto-cli")
+        self.assertEqual(self.formula.read_text(), self.original)
+
+    def test_reject_wrong_oidc_issuer(self):
+        with self.assertRaisesRegex(ValueError, "verified Sigstore certificate identity mismatch"):
+            self.run_update(cert_issuer="https://evil.example")
         self.assertEqual(self.formula.read_text(), self.original)
 
     def test_reject_source_lock_mismatch(self):
@@ -181,8 +253,14 @@ class UpdateFormulaTests(unittest.TestCase):
             self.run_update()
         self.assertEqual(self.formula.read_text(), self.original)
 
-    def test_reject_update_lock_mismatch(self):
+    def test_reject_update_lock_integrity_mismatch(self):
         self.update_lock["packages"][0]["integrity"] = "sha512-tampered"
+        with self.assertRaisesRegex(ValueError, "update-lock does not match"):
+            self.run_update()
+        self.assertEqual(self.formula.read_text(), self.original)
+
+    def test_reject_update_lock_version_mismatch(self):
+        self.update_lock["packages"][0]["version"] = "2.0.0"
         with self.assertRaisesRegex(ValueError, "update-lock does not match"):
             self.run_update()
         self.assertEqual(self.formula.read_text(), self.original)

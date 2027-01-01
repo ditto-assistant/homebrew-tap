@@ -119,6 +119,18 @@ class SyncHeydittoTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Only automation's same-repository release PR"):
                 sync.ensure_pr(dry_run=False)
 
+    def test_wait_and_merge_exits_nonzero_on_deadline(self):
+        with (
+            patch.object(sync, "reconcile_merge", return_value=True) as reconcile,
+            patch.object(sync, "run"),
+            patch.object(sync.time, "sleep"),
+            patch.object(sync.time, "monotonic", side_effect=[0, 1, sync.WAIT_SECONDS]),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                sync.wait_and_merge(HEAD)
+            self.assertIn("Timed out waiting for exact-head Ditto approval", str(ctx.exception))
+            self.assertEqual(2, reconcile.call_count)
+
 
 if __name__ == "__main__":
     unittest.main()
