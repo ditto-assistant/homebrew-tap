@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: Exact commit SHA to validate
+        required: false
+        type: string
 permissions:
   contents: read
 jobs:
@@ -11,6 +17,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - run: python3 -m unittest discover -s tests -v
       - run: python3 -O -m unittest discover -s tests -v
   install:
@@ -21,15 +29,19 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - uses: Homebrew/actions/setup-homebrew@d482da0e602890d3160aade42e72c8556103bf04
         with:
           stable: true
       - name: Install the candidate tap and exercise the installed binary
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
+          TARGET_SHA: ${{ inputs.ref || github.sha }}
         run: |
-          git checkout --detach "$GITHUB_SHA"
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf '%s\n' "$TARGET_SHA" | grep -Eq '^[0-9a-f]{40}$'
+          git checkout --detach "$TARGET_SHA"
+          test "$(git rev-parse HEAD)" = "$TARGET_SHA"
           test -f "$(brew --repository ditto-assistant/tap)/Formula/heyditto.rb"
           brew install --build-from-source ditto-assistant/tap/heyditto
           brew test ditto-assistant/tap/heyditto
