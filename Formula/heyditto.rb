@@ -1,14 +1,14 @@
 class Heyditto < Formula
   desc "Ditto memory, inference, and code review from the terminal"
   homepage "https://github.com/ditto-assistant/ditto-cli"
-  url "https://registry.npmjs.org/@heyditto/cli/-/cli-3.88.0.tgz"
-  sha256 "72cec31cc65676cabfa9db11a493524fa0a03c2322eb1b1ce3a9158489f9d977"
+  url "https://registry.npmjs.org/@heyditto/cli/-/cli-3.89.0.tgz"
+  sha256 "3a89530c61183f6d018d331a8df35d10774d266f55a3b55b333de4709d0efb07"
   license "MIT"
 
   depends_on "node@24"
 
   resource "dependency-lock" do
-    url "https://raw.githubusercontent.com/ditto-assistant/ditto-cli/eee0d46b5a43e55e62b4bbd000513ba020b1e411/package-lock.json"
+    url "https://raw.githubusercontent.com/ditto-assistant/ditto-cli/4b82b22b3ad12a32d8422a1186d41e9a243d4706/package-lock.json"
     sha256 "99f708f8e072da1673e3ea9fa6d6106281a3266dd76751670c7f0afb6911bad0"
   end
 
